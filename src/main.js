@@ -1,5 +1,5 @@
 import "./styles.css";
-import { CATEGORIES } from "./data/subjects.js";
+import { CATEGORIES, LEGACY_ANIMALS } from "./data/subjects.js";
 import {
   DRAWING_CHALLENGES,
   DRAWING_TOOLS,
@@ -100,7 +100,34 @@ function categoryById(id) {
 const SUBJECT_LABELS = {
   objects: "Object",
   animals: "Animal",
+  mammals: "Mammal",
+  birds: "Bird",
+  reptiles: "Reptile",
+  weapons: "Weapon",
 };
+
+const LEGACY_CATEGORY_IDS = [
+  "food", "objects", "animals", "plants", "people", "mythology",
+  "places", "nature", "vehicles", "fantasy", "symbols", "abstract",
+];
+
+function resolvedCategoryId(value) {
+  if (value.categoryId === "animals") {
+    return LEGACY_ANIMALS[value.text] || "mammals";
+  }
+  return value.categoryId;
+}
+
+function restoreCategories(saved) {
+  // A former "All" selection should still include the new categories.
+  if (LEGACY_CATEGORY_IDS.every((id) => saved.includes(id))) {
+    return [...ALL_CATEGORY_IDS];
+  }
+  const expanded = saved.flatMap((id) =>
+    id === "animals" ? ["mammals", "birds", "reptiles"] : [id],
+  );
+  return [...new Set(expanded.filter((id) => ALL_CATEGORY_IDS.includes(id)))];
+}
 
 function isSubjectKey(key) {
   return key === "subject" || key === "second" || key.startsWith("subject:");
@@ -146,12 +173,12 @@ function rollSecond(prompt, avoid = []) {
   let pool = enabledCategories();
   if (allSubjects()) {
     const unused = pool.filter(
-      (category) => !primary.some((card) => card.value.categoryId === category.id),
+      (category) => !primary.some((card) => resolvedCategoryId(card.value) === category.id),
     );
     if (unused.length) pool = unused;
   } else if (pool.length > 1 && primary.length) {
     const unused = pool.filter(
-      (category) => !primary.some((card) => card.value.categoryId === category.id),
+      (category) => !primary.some((card) => resolvedCategoryId(card.value) === category.id),
     );
     if (unused.length) pool = unused;
   }
@@ -168,7 +195,7 @@ function buildSubjectCards(previous, respectLocks) {
   const pool = enabledCategories();
   for (const [key, card] of Object.entries(previous?.cards || {})) {
     if (!isPrimarySubject(key)) continue;
-    const nextKey = subjectKey(card.value.categoryId);
+    const nextKey = subjectKey(resolvedCategoryId(card.value));
     prior[nextKey] = { ...clonePrompt(card), key: nextKey };
   }
   if (respectLocks) {
@@ -198,11 +225,11 @@ function buildSubjectCards(previous, respectLocks) {
   if (allSubjects()) {
     if (!Object.keys(cards).length) {
       let choices = CATEGORIES;
-      const previousIds = Object.values(prior).map((card) => card.value.categoryId);
+      const previousIds = Object.values(prior).map((card) => resolvedCategoryId(card.value));
       const fresh = choices.filter(
         (category) =>
           !previousIds.includes(category.id) &&
-          !(keepSecond && priorSecond.value.categoryId === category.id),
+          !(keepSecond && resolvedCategoryId(priorSecond.value) === category.id),
       );
       if (fresh.length) choices = fresh;
       add(pick(choices));
@@ -215,6 +242,9 @@ function buildSubjectCards(previous, respectLocks) {
     for (const category of CATEGORIES) {
       const key = subjectKey(category.id);
       if (cards[key]) ordered[key] = cards[key];
+    }
+    for (const key of Object.keys(cards)) {
+      if (!ordered[key]) ordered[key] = cards[key];
     }
     for (const key of Object.keys(cards)) delete cards[key];
     Object.assign(cards, ordered);
@@ -288,7 +318,7 @@ function freshCard(key, prompt) {
 function rerollValue(card, prompt) {
   const key = card.key;
   if (isPrimarySubject(key)) {
-    const category = categoryById(card.value.categoryId);
+    const category = categoryById(resolvedCategoryId(card.value));
     return rollCategorySubject(category, [
       card.value.text,
       ...subjectCards(prompt).map((other) => other.value.text),
@@ -457,7 +487,7 @@ function cardLabel(key, medium) {
 }
 
 function displayLabel(card, medium) {
-  if (card.key === "subject") return subjectLabel(card.value.categoryId);
+  if (isPrimarySubject(card.key)) return subjectLabel(card.value.categoryId);
   return cardLabel(card.key, medium);
 }
 
@@ -722,10 +752,24 @@ async function rerollCard(key) {
   const next = clonePrompt(state.prompt);
   next.id = crypto.randomUUID();
   next.createdAt = Date.now();
-  next.cards[key] = {
+  const rerolled = {
     ...card,
     value: rerollValue(card, state.prompt),
   };
+  const migratedKey =
+    isPrimarySubject(key) && card.value.categoryId === "animals"
+      ? subjectKey(rerolled.value.categoryId)
+      : key;
+  if (migratedKey !== key && !next.cards[migratedKey]) {
+    rerolled.key = migratedKey;
+    next.cards = Object.fromEntries(
+      Object.entries(next.cards).map(([k, existing]) =>
+        k === key ? [migratedKey, rerolled] : [k, existing],
+      ),
+    );
+  } else {
+    next.cards[key] = rerolled;
+  }
   render();
   await animateRoll(next, [key]);
   state.prompt = next;
@@ -1030,7 +1074,7 @@ function renderListView(kind) {
     const row = el("article", "history-card");
     const button = el("button", "history-open");
     button.type = "button";
-const subjects = subjectCards(item);
+    const subjects = subjectCards(item);
     const subject = el("span", "history-subject");
     if (subjects.length > 1) {
       for (const card of subjects) {
@@ -1114,7 +1158,7 @@ function restore() {
   if (settings && typeof settings === "object") {
     if (MEDIUMS.some((medium) => medium.id === settings.medium)) state.medium = settings.medium;
     if (Array.isArray(settings.categories)) {
-      const valid = settings.categories.filter((id) => ALL_CATEGORY_IDS.includes(id));
+      const valid = restoreCategories(settings.categories);
       if (valid.length) state.categories = valid;
     }
     if (settings.twists && typeof settings.twists === "object") {
@@ -1130,6 +1174,9 @@ function restore() {
 }
 
 restore();
+if (loadJSON(KEYS.settings, null)?.categories?.includes?.("animals")) {
+  persistSettings();
+}
 render();
 
 function appRootUrl() {
