@@ -1,0 +1,15 @@
+{
+  "name": "kindling",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Random art prompts to break artist block",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1 --port 4173",
+    "build": "vite build",
+    "preview": "vite preview --host 127.0.0.1 --port 4173"
+  },
+  "devDependencies": {
+    "vite": "^8.4.6"
+  }
+}
