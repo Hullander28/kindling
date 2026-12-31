@@ -97,25 +97,139 @@ function categoryById(id) {
   return CATEGORIES.find((category) => category.id === id) || CATEGORIES[0];
 }
 
-function rollSubject(avoid) {
-  const pool = enabledCategories();
-  let category = pick(pool);
-  if (avoid && pool.length > 1) {
-    let guard = 0;
-    while (category.id === avoid.categoryId && guard < 10) {
-      category = pick(pool);
-      guard += 1;
-    }
-  }
-  let text = pick(category.items);
-  if (avoid && category.id === avoid.categoryId) {
-    text = pickDifferent(category.items, avoid.text, (a, b) => a === b);
-  }
+const SUBJECT_LABELS = {
+  objects: "Object",
+  animals: "Animal",
+};
+
+function isSubjectKey(key) {
+  return key === "subject" || key === "second" || key.startsWith("subject:");
+}
+
+function isPrimarySubject(key) {
+  return key === "subject" || key.startsWith("subject:");
+}
+
+function subjectKey(id) {
+  return "subject:" + id;
+}
+
+function allSubjects() {
+  return enabledCategories().length === CATEGORIES.length;
+}
+
+function secondAvailable() {
+  return allSubjects() || enabledCategories().length === 1;
+}
+
+function subjectCards(prompt) {
+  return Object.entries(prompt?.cards || {})
+    .filter(([key]) => isSubjectKey(key))
+    .map(([, card]) => card);
+}
+
+function subjectLabel(categoryId) {
+  return SUBJECT_LABELS[categoryId] || categoryById(categoryId).name;
+}
+
+function rollCategorySubject(category, avoid = []) {
+  const choices = category.items.filter((item) => !avoid.includes(item));
   return {
     categoryId: category.id,
     categoryName: category.name,
-    text,
+    text: pick(choices.length ? choices : category.items),
   };
+}
+
+function rollSecond(prompt, avoid = []) {
+  const primary = subjectCards(prompt).filter((card) => card.key !== "second");
+  let pool = enabledCategories();
+  if (allSubjects()) {
+    const unused = pool.filter(
+      (category) => !primary.some((card) => card.value.categoryId === category.id),
+    );
+    if (unused.length) pool = unused;
+  } else if (pool.length > 1 && primary.length) {
+    const unused = pool.filter(
+      (category) => !primary.some((card) => card.value.categoryId === category.id),
+    );
+    if (unused.length) pool = unused;
+  }
+  const category = pick(pool);
+  return rollCategorySubject(category, [
+    ...primary.map((card) => card.value.text),
+    ...avoid,
+  ]);
+}
+
+function buildSubjectCards(previous, respectLocks) {
+  const prior = {};
+  const cards = {};
+  const pool = enabledCategories();
+  for (const [key, card] of Object.entries(previous?.cards || {})) {
+    if (!isPrimarySubject(key)) continue;
+    const nextKey = subjectKey(card.value.categoryId);
+    prior[nextKey] = { ...clonePrompt(card), key: nextKey };
+  }
+  if (respectLocks) {
+    for (const [key, card] of Object.entries(prior)) {
+      if (card.locked) cards[key] = clonePrompt(card);
+    }
+  }
+
+  const priorSecond = previous?.cards?.second;
+  const keepSecond = Boolean(respectLocks && priorSecond?.locked);
+  const used = () => [
+    ...Object.values(cards).map((card) => card.value.text),
+    ...(keepSecond ? [priorSecond.value.text] : []),
+  ];
+  const add = (category) => {
+    const key = subjectKey(category.id);
+    cards[key] = {
+      key,
+      locked: false,
+      value: rollCategorySubject(category, [
+        ...used(),
+        ...(prior[key] ? [prior[key].value.text] : []),
+      ]),
+    };
+  };
+
+  if (allSubjects()) {
+    if (!Object.keys(cards).length) {
+      let choices = CATEGORIES;
+      const previousIds = Object.values(prior).map((card) => card.value.categoryId);
+      const fresh = choices.filter(
+        (category) =>
+          !previousIds.includes(category.id) &&
+          !(keepSecond && priorSecond.value.categoryId === category.id),
+      );
+      if (fresh.length) choices = fresh;
+      add(pick(choices));
+    }
+  } else {
+    for (const category of pool) {
+      if (!cards[subjectKey(category.id)]) add(category);
+    }
+    const ordered = {};
+    for (const category of CATEGORIES) {
+      const key = subjectKey(category.id);
+      if (cards[key]) ordered[key] = cards[key];
+    }
+    for (const key of Object.keys(cards)) delete cards[key];
+    Object.assign(cards, ordered);
+  }
+
+  if (keepSecond) {
+    cards.second = clonePrompt(priorSecond);
+  } else if (state.twists.second && secondAvailable()) {
+    cards.second = {
+      key: "second",
+      locked: false,
+      value: rollSecond({ cards }, priorSecond ? [priorSecond.value.text] : []),
+    };
+  }
+  return cards;
 }
 
 function rollPalette(current) {
@@ -133,8 +247,7 @@ function rollSize(current) {
 }
 
 function cardKeys() {
-  const keys = ["subject"];
-  if (state.twists.second) keys.push("second");
+  const keys = [];
   if (state.twists.mood) keys.push("mood");
   if (state.twists.palette) keys.push("palette");
   if (state.medium === "tattoo") {
@@ -151,8 +264,10 @@ function cardKeys() {
 
 function freshCard(key, prompt) {
   const locked = false;
-  if (key === "subject") return { key, locked, value: rollSubject() };
-  if (key === "second") return { key, locked, value: rollSubject(prompt?.subject?.value) };
+  if (key.startsWith("subject:")) {
+    return { key, locked, value: rollCategorySubject(categoryById(key.slice(8))) };
+  }
+  if (key === "second") return { key, locked, value: rollSecond(prompt) };
   if (key === "mood") return { key, locked, value: pick(MOODS) };
   if (key === "palette") return { key, locked, value: rollPalette() };
   if (key === "timer") return { key, locked, value: pick(TIMERS) };
@@ -172,12 +287,15 @@ function freshCard(key, prompt) {
 
 function rerollValue(card, prompt) {
   const key = card.key;
-  if (key === "subject") return rollSubject(card.value);
-  if (key === "second") {
-    const next = rollSubject(prompt.subject?.value);
-    if (next.text === card.value.text) return rollSubject(prompt.subject?.value);
-    return next;
+  if (isPrimarySubject(key)) {
+    const category = categoryById(card.value.categoryId);
+    return rollCategorySubject(category, [
+      card.value.text,
+      ...subjectCards(prompt).map((other) => other.value.text),
+    ]);
   }
+  if (key === "second") return rollSecond(prompt, [card.value.text]);
+
   if (key === "mood") return pickDifferent(MOODS, card.value, (a, b) => a === b);
   if (key === "palette") return rollPalette(card.value);
   if (key === "timer") return pickDifferent(TIMERS, card.value, (a, b) => a === b);
@@ -206,7 +324,7 @@ function buildPrompt(previous, { respectLocks }) {
     id: crypto.randomUUID(),
     medium: state.medium,
     createdAt: Date.now(),
-    cards: {},
+    cards: buildSubjectCards(previous, respectLocks),
   };
   for (const key of cardKeys()) {
     const prior = previous?.cards?.[key];
@@ -223,35 +341,32 @@ function buildPrompt(previous, { respectLocks }) {
       next.cards[key] = freshCard(key, next);
     }
   }
-  if (next.cards.second && next.cards.subject) {
-    let guard = 0;
-    while (
-      next.cards.second.value.text === next.cards.subject.value.text &&
-      guard < 8
-    ) {
-      if (!(respectLocks && previous?.cards?.second?.locked)) {
-        next.cards.second.value = rollSubject(next.cards.subject.value);
-      }
-      guard += 1;
-    }
-  }
   return next;
 }
 
-function syncPromptToSettings() {
+function syncPromptToSettings(changedTwist = null) {
   if (!state.prompt) return;
   const previous = state.prompt;
   const next = {
     ...previous,
     medium: state.medium,
-    cards: {},
+    cards: Object.fromEntries(
+      Object.entries(previous.cards).filter(([key]) => isSubjectKey(key)),
+    ),
   };
+  if (changedTwist === "second") {
+    if (!state.twists.second) {
+      if (next.cards.second && !next.cards.second.locked) delete next.cards.second;
+    } else if (!next.cards.second && secondAvailable()) {
+      next.cards.second = freshCard("second", next);
+    }
+  }
   for (const key of cardKeys()) {
     if (previous.cards[key] && previous.medium === state.medium) {
       next.cards[key] = previous.cards[key];
     } else if (
       previous.cards[key] &&
-      ["subject", "second", "mood", "palette", "timer"].includes(key)
+      ["mood", "palette", "timer"].includes(key)
     ) {
       next.cards[key] = previous.cards[key];
     } else {
@@ -325,6 +440,7 @@ function mediumLabel(id) {
 }
 
 function cardLabel(key, medium) {
+  if (key.startsWith("subject:")) return subjectLabel(key.slice(8));
   const labels = {
     subject: "Subject",
     second: "Combine with",
@@ -340,10 +456,15 @@ function cardLabel(key, medium) {
   return labels[key] || key;
 }
 
+function displayLabel(card, medium) {
+  if (card.key === "subject") return subjectLabel(card.value.categoryId);
+  return cardLabel(card.key, medium);
+}
+
 function cardText(card) {
   if (!card) return "";
   const { key, value } = card;
-  if (key === "subject" || key === "second") return value.text;
+  if (isSubjectKey(key)) return value.text;
   if (key === "palette") return value.name;
   if (key === "timer") return `${value} minutes`;
   if (key === "size") return `${value.label} · ${value.detail}`;
@@ -357,7 +478,9 @@ function formatPrompt(prompt) {
     const card = prompt.cards[key];
     if (key === "palette") {
       lines.push(`Colors: ${card.value.name} (${card.value.colors.join(", ")})`);
-    } else if (key === "subject" || key === "second") {
+    } else if (isPrimarySubject(key)) {
+      lines.push(`${subjectLabel(card.value.categoryId)}: ${card.value.text}`);
+    } else if (key === "second") {
       lines.push(`${cardLabel(key, prompt.medium)}: ${card.value.text} [${card.value.categoryName}]`);
     } else {
       lines.push(`${cardLabel(key, prompt.medium)}: ${cardText(card)}`);
@@ -447,6 +570,7 @@ function toggleCategory(id) {
 }
 
 function selectAllCategories() {
+  if (state.spinning) return;
   state.categories = [...ALL_CATEGORY_IDS];
   persistSettings();
   haptic(8);
@@ -458,7 +582,7 @@ function toggleTwist(key) {
   state.twists[key] = !state.twists[key];
   persistSettings();
   haptic(8);
-  syncPromptToSettings();
+  syncPromptToSettings(key);
   render();
 }
 
@@ -526,14 +650,17 @@ function paintCardValue(node, card) {
     node.append(name, swatches);
     return;
   }
-  if (card.key === "subject" || card.key === "second") {
-    const meta = document.createElement("span");
-    meta.className = "card-meta";
-    meta.textContent = card.value.categoryName;
+  if (isSubjectKey(card.key)) {
     const text = document.createElement("span");
     text.className = "card-text";
     text.textContent = card.value.text;
-    node.append(meta, text);
+    if (card.key === "second") {
+      const meta = document.createElement("span");
+      meta.className = "card-meta";
+      meta.textContent = subjectLabel(card.value.categoryId);
+      node.append(meta);
+    }
+    node.append(text);
     return;
   }
   const text = document.createElement("span");
@@ -554,19 +681,22 @@ async function strike() {
 
   const previous = state.prompt;
   const next = buildPrompt(previous, { respectLocks: Boolean(previous) });
-  const unlocked = cardKeys().filter((key) => !previous?.cards?.[key]?.locked);
+  const unlocked = Object.keys(next.cards).filter((key) => {
+    const prior = previous?.cards?.[key];
+    return !prior?.locked;
+  });
 
   if (!previous) {
     state.prompt = {
       ...next,
       cards: Object.fromEntries(
-        cardKeys().map((key) => [key, { ...next.cards[key], value: previewValue(key, next).value }]),
+        Object.keys(next.cards).map((key) => [key, { ...next.cards[key], value: previewValue(key, next).value }]),
       ),
     };
     render();
   }
 
-  await animateRoll(next, previous ? unlocked : cardKeys());
+  await animateRoll(next, previous ? unlocked : Object.keys(next.cards));
   state.prompt = next;
   state.spinning = false;
   state.reveal = true;
@@ -596,9 +726,6 @@ async function rerollCard(key) {
     ...card,
     value: rerollValue(card, state.prompt),
   };
-  if (key === "subject" && next.cards.second && next.cards.second.value.text === next.cards.subject.value.text) {
-    next.cards.subject.value = rollSubject(next.cards.second.value);
-  }
   render();
   await animateRoll(next, [key]);
   state.prompt = next;
@@ -718,13 +845,16 @@ function renderCategories() {
     chip.addEventListener("click", () => toggleCategory(category.id));
     chips.append(chip);
   }
-  section.append(head, chips);
+  const hint = allOn
+    ? "All gives you one random subject. Choose specific categories to get one item from each."
+    : "Each selected category gives you one item on your next strike.";
+  section.append(head, chips, el("p", "subject-hint", hint));
   return section;
 }
 
 function twistOptions() {
   const options = [
-    { key: "second", label: "Second subject" },
+    ...(secondAvailable() ? [{ key: "second", label: "Second subject" }] : []),
     { key: "mood", label: "Mood" },
     { key: "palette", label: "Colors" },
     { key: "timer", label: "Timer" },
@@ -759,10 +889,11 @@ function renderCard(card) {
   article.dataset.card = card.key;
 
   const top = el("div", "card-top");
-  top.append(el("p", "card-kicker", cardLabel(card.key, state.medium)));
+  const label = displayLabel(card, state.medium);
+  top.append(el("p", "card-kicker", label));
 
   const lock = iconButton(
-    card.locked ? `Unlock ${cardLabel(card.key, state.medium)}` : `Lock ${cardLabel(card.key, state.medium)}`,
+    card.locked ? `Unlock ${label}` : `Lock ${label}`,
     `lock${card.locked ? " is-locked" : ""}`,
     (event) => {
       event.stopPropagation();
@@ -824,7 +955,7 @@ function renderResults() {
   );
   section.append(intro);
 
-  for (const key of cardKeys()) {
+  for (const key of Object.keys(state.prompt.cards)) {
     const card = state.prompt.cards[key];
     if (card) section.append(renderCard(card));
   }
@@ -899,17 +1030,34 @@ function renderListView(kind) {
     const row = el("article", "history-card");
     const button = el("button", "history-open");
     button.type = "button";
-    const subject = item.cards?.subject?.value?.text || "Prompt";
+const subjects = subjectCards(item);
+    const subject = el("span", "history-subject");
+    if (subjects.length > 1) {
+      for (const card of subjects) {
+        const row = el("span", "history-subject-row");
+        const name = card.key === "second"
+          ? subjectLabel(card.value.categoryId)
+          : displayLabel(card, item.medium);
+        row.append(
+          el("span", "history-category", name),
+          document.createTextNode(card.value.text),
+        );
+        subject.append(row);
+      }
+    } else {
+      subject.textContent = subjects[0]?.value?.text || "Prompt";
+    }
     button.append(
       el("span", "history-medium", mediumLabel(item.medium)),
-      el("span", "history-subject", subject),
+      subject,
     );
     const extras = Object.keys(item.cards || {})
-      .filter((key) => key !== "subject")
+      .filter((key) => !isSubjectKey(key))
       .slice(0, 3)
       .map((key) => cardText(item.cards[key]))
       .join(" · ");
     if (extras) button.append(el("span", "history-extra", extras));
+
     button.addEventListener("click", () => loadPrompt(item));
     const copy = el("button", "mini-btn", "Copy");
     copy.type = "button";
@@ -974,7 +1122,7 @@ function restore() {
     }
   }
   const last = loadJSON(KEYS.last, null);
-  if (last?.cards?.subject) {
+  if (last?.cards && subjectCards(last).length) {
     state.prompt = last;
     if (MEDIUMS.some((medium) => medium.id === last.medium)) state.medium = last.medium;
     syncPromptToSettings();
